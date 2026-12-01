@@ -532,6 +532,7 @@ function server() {
         const fs = require('node:fs');
         const path = require('node:path');
         if (url.pathname === '/v2') { res.writeHead(308, {Location:'v2/'}); return res.end(); }
+        if (url.pathname === '/v3') { res.writeHead(308, {Location:'v3/'}); return res.end(); }
         const files = {
           '/ui-mode.js': ['ui-mode.js','application/javascript; charset=utf-8'],
           '/api-transport.js': ['api-transport.js','application/javascript; charset=utf-8'],
@@ -543,6 +544,17 @@ function server() {
           '/v2/dialogs.js': ['v2/dialogs.js','application/javascript; charset=utf-8'],
           '/v2/sw.js': ['v2/sw.js','application/javascript; charset=utf-8'],
           '/v2/manifest.webmanifest': ['v2/manifest.webmanifest','application/manifest+json; charset=utf-8'],
+          '/v3/': ['v3/index.html','text/html; charset=utf-8'],
+          '/v3/index.html': ['v3/index.html','text/html; charset=utf-8'],
+          '/v3/styles.css': ['v3/styles.css','text/css; charset=utf-8'],
+          '/v3/app.js': ['v3/app.js','application/javascript; charset=utf-8'],
+          '/v3/cloud.js': ['v3/cloud.js','application/javascript; charset=utf-8'],
+          '/v3/dialogs.js': ['v3/dialogs.js','application/javascript; charset=utf-8'],
+          '/v3/sw.js': ['v3/sw.js','application/javascript; charset=utf-8'],
+          '/v3/manifest.webmanifest': ['v3/manifest.webmanifest','application/manifest+json; charset=utf-8'],
+          '/whats-new.js': ['whats-new.js','application/javascript; charset=utf-8'],
+          '/club/appearance.css': ['club/appearance.css','text/css; charset=utf-8'],
+          '/club/appearance.js': ['club/appearance.js','application/javascript; charset=utf-8'],
           '/': ['index.html','text/html; charset=utf-8'],
           '/index.html': ['index.html','text/html; charset=utf-8'],
           '/data/curriculum.json': ['data/curriculum.json','application/json; charset=utf-8'],

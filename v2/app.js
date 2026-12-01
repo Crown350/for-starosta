@@ -566,6 +566,7 @@ function viewMore(){
     <h2>Интерфейс</h2>
     <p class="hint">Сейчас включён новый режим</p>
     <a class="btn ghost wide ui-mode-link" data-ui-mode="old" href="../">Переключиться на старый режим</a>
+    <a class="btn ghost wide ui-mode-link" data-ui-mode="v3" href="../v3/">Переключиться на режим V3</a>
     <div class="end-spacer" aria-hidden="true"></div>`;
 }
 

@@ -470,7 +470,8 @@ function viewMore(){
     <button class="btn ghost wide" type="button" data-whats-new>Что нового</button>
     <h2>Интерфейс</h2>
     <p class="hint">Сейчас включён старый режим</p>
-    <a class="btn ghost wide ui-mode-link" data-ui-mode="new" href="v2/">Переключиться на новый режим</a>
+    <a class="btn ghost wide ui-mode-link" data-ui-mode="new" href="v2/">Переключиться на новый режим (V2)</a>
+    <a class="btn ghost wide ui-mode-link" data-ui-mode="v3" href="v3/">Переключиться на режим V3</a>
     <div style="height:20px"></div>`;
 }
 

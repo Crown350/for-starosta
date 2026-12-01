@@ -11,12 +11,12 @@
   const requestedMode=queryParams?.get('from');
   let savedMode;
   try{savedMode=localStorage.getItem('starosta-ui-mode');}catch{}
-  const journalMode=requestedMode==='old'||requestedMode==='new'?requestedMode:savedMode==='new'?'new':'old';
+  const journalMode=requestedMode==='old'||requestedMode==='new'||requestedMode==='v3'?requestedMode:savedMode==='new'?'new':savedMode==='v3'?'v3':'old';
   const alternateMode=journalMode==='old'?'new':'old';
   if(requestedMode===journalMode)saveMode(journalMode);
 
   function journalUrl(mode){
-    const url=new URL(mode==='new'?'../v2/':'../',scriptSrc);
+    const url=new URL(mode==='new'?'../v2/':mode==='v3'?'../v3/':'../',scriptSrc);
     url.searchParams.set('ui',mode);
     return url.href;
   }

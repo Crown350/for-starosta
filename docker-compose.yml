@@ -1,0 +1,20 @@
+services:
+  starosta:
+    build: .
+    container_name: starosta-app
+    restart: unless-stopped
+    ports:
+      - "${STAROSTA_PORT:-8787}:8787"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8787"
+      DATA_DIR: "/data"
+      GROUP: "${GROUP:-}"
+      OWNER_KEY: "${OWNER_KEY:-}"
+      DEPUTY_KEY: "${DEPUTY_KEY:-}"
+      ALLOWED_ORIGIN: "${ALLOWED_ORIGIN:-}"
+    volumes:
+      - starosta_data:/data
+
+volumes:
+  starosta_data:
