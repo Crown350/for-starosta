@@ -64,7 +64,9 @@
     const out={};
     for(const f of fields){
       const el=document.getElementById('ef-'+f.name);
-      out[f.name]=el.type==='checkbox'?el.checked:el.value;
+      if(el.type==='checkbox')out[f.name]=el.checked;
+      else if(f.type==='number')out[f.name]=String(el.value??'').trim().replace(',','.');
+      else out[f.name]=el.value;
     }
     return out;
   };

@@ -44,9 +44,34 @@ function fresh(){
       code:'09.03.02', profile:'Системы искусственного интеллекта и обработка больших данных',
       group:'', week:'odd', importedAt:''
     },
+    bgtuSkipped:{},
     limit: 3              // порог пропусков
   };
 }
+const BANNED_OBJ_KEYS=new Set(['__proto__','constructor','prototype']);
+function stripUnsafeKeys(val){
+  if(!val||typeof val!=='object')return val;
+  if(Array.isArray(val))return val.map(stripUnsafeKeys);
+  const out={};
+  for(const k of Object.keys(val)){if(!BANNED_OBJ_KEYS.has(k))out[k]=stripUnsafeKeys(val[k]);}
+  return out;
+}
+function sanitizeJournalState(raw){
+  const base=fresh();
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return base;
+  const src=stripUnsafeKeys(raw);
+  if(typeof src.group==='string')base.group=src.group;
+  if(Number.isFinite(+src.limit)&&+src.limit>=1)base.limit=Math.min(100,Math.round(+src.limit));
+  for(const k of ['students','teachers','subjects','lessons','works','funds','tpl']){
+    if(Array.isArray(src[k]))base[k]=src[k].filter(x=>x&&typeof x==='object'&&!Array.isArray(x));
+  }
+  for(const k of ['att','subs','pays']){if(src[k]&&typeof src[k]==='object'&&!Array.isArray(src[k]))base[k]=src[k];}
+  if(src.duty&&typeof src.duty==='object'&&!Array.isArray(src.duty))base.duty={idx:Number.isInteger(src.duty.idx)?src.duty.idx:0,log:Array.isArray(src.duty.log)?src.duty.log:[]};
+  if(src.schedule&&typeof src.schedule==='object'&&!Array.isArray(src.schedule))base.schedule=Object.assign(base.schedule,src.schedule);
+  if(src.bgtuSkipped&&typeof src.bgtuSkipped==='object'&&!Array.isArray(src.bgtuSkipped))base.bgtuSkipped=src.bgtuSkipped;
+  return base;
+}
+window.sanitizeJournalState=sanitizeJournalState;
 let S = fresh();
 let tab = 'pairs', view = null, ctx = {};
 let curDate = todayISO();
@@ -54,10 +79,12 @@ let curDate = todayISO();
 /* ============================ УТИЛИТЫ ============================ */
 const $ = id => document.getElementById(id);
 const uid = p => p + Date.now().toString(36) + Math.random().toString(36).slice(2,5);
-function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function safeTeacherUrl(raw){try{const u=new URL(String(raw||''));return (u.protocol==='https:'||u.protocol==='http:')?u.href:'';}catch{return '';}}
 function todayISO(){ const d=new Date(); return new Date(d.getTime()-d.getTimezoneOffset()*6e4).toISOString().slice(0,10); }
+function validISO(iso){ return /^\d{4}-\d{2}-\d{2}$/.test(String(iso||'')) && Number.isFinite(Date.parse(iso+'T12:00:00Z')); }
 function fmtDate(iso){ const [y,m,d]=iso.split('-'); return `${d}.${m}.${y}`; }
-function dowOf(iso){ return new Date(iso+'T12:00:00').getDay(); }
+function dowOf(iso){ return new Date(iso+'T12:00:00Z').getUTCDay(); }
 function subjName(id){ const s=S.subjects.find(x=>x.id===id); return s?s.name:'без предмета'; }
 function teachName(id){ const t=S.teachers.find(x=>x.id===id); return t?t.fio:''; }
 function stud(id){ return S.students.find(x=>x.id===id); }
@@ -153,7 +180,7 @@ function viewPairs(){
   let h = head('Пары', `${DOW[d]} · БГТУ: ${bgtuWeekLabel(bgtuCurrentWeekForDate(curDate))} неделя`) + `
     <div class="row date-row">
       <button class="iconbtn" data-act="dshift" data-v="-1">‹</button>
-      <input type="date" id="curDate" value="${curDate}">
+      <input type="date" id="curDate" value="${esc(curDate)}">
       <button class="iconbtn" data-act="dshift" data-v="1">›</button>
       <button class="iconbtn" data-act="today">сегодня</button>
     </div></header>`;
@@ -165,20 +192,20 @@ function viewPairs(){
   }
   ls.forEach(l=>{
     const a = S.att[l.id]||{};
-    let n=0,u=0; Object.values(a).forEach(v=>{ if(v==='n')n++; else if(v==='u')u++; });
-    const was = S.students.length-n-u;
+    let n=0,u=0; if(S.students.length){ S.students.forEach(s=>{ const v=a[s.id]; if(v==='n')n++; else if(v==='u')u++; }); } else { Object.values(a).forEach(v=>{ if(v==='n')n++; else if(v==='u')u++; }); }
+    const was = Math.max(0,S.students.length-n-u);
     h += `<li class="card">
-      <div class="lesson" data-act="openatt" data-id="${l.id}">
-        <span class="pairno">${l.pair}</span>
+      <div class="lesson" data-act="openatt" data-id="${esc(l.id)}">
+        <span class="pairno">${esc(l.pair)}</span>
         <span class="t"><b>${esc(subjName(l.subjectId))}</b>
           <span>${l.time?esc(l.time)+' · ':''}${esc(l.kind||'')}${lessonLocation(l)?' · '+lessonLocation(l):''}${l.teacherId?' · '+esc(formatTeacherName(teachName(l.teacherId))):''}</span></span>
         <span class="chip ${n?'bad':'ok'}">${n} Н</span>
         ${u?`<span class="chip warn">${u} У</span>`:''}
       </div>
       <div class="row">
-        <button class="btn ghost" data-act="openatt" data-id="${l.id}" style="flex:1">${window.cloudCanEdit?.()?`Отметить (был${was===S.students.length?'и все':'о '+was})`:'Посмотреть пару'}</button>
-        <button class="iconbtn" data-act="editlesson" data-id="${l.id}">✎</button>
-        <button class="iconbtn" data-act="dellesson" data-id="${l.id}">🗑</button>
+        <button class="btn ghost" data-act="openatt" data-id="${esc(l.id)}" style="flex:1">${window.cloudCanEdit?.()?`Отметить (был${was===S.students.length?'и все':'о '+was})`:'Посмотреть пару'}</button>
+        <button class="iconbtn" data-act="editlesson" data-id="${esc(l.id)}">✎</button>
+        <button class="iconbtn" data-act="dellesson" data-id="${esc(l.id)}">🗑</button>
       </div>
     </li>`;
   });
@@ -194,9 +221,9 @@ function viewAtt(){
   const l = S.lessons.find(x=>x.id===ctx.lesson);
   if(!l){ view=null; return viewPairs(); }
   const a = attOf(l.id);
-  let n=0,u=0; Object.values(a).forEach(v=>{ if(v==='n')n++; else if(v==='u')u++; });
-  const tot=S.students.length||1, was=S.students.length-n-u;
-  let h = head(subjName(l.subjectId), `${fmtDate(l.date)} · ${l.pair} пара · ${esc(l.kind||'')}${l.room?' · ауд. '+esc(l.room):''} <button class="back" data-act="editlesson" data-id="${l.id}">изменить</button>`, 1) + `
+  let n=0,u=0; S.students.forEach(s=>{ const v=a[s.id]; if(v==='n')n++; else if(v==='u')u++; });
+  const tot=S.students.length||1, was=Math.max(0,S.students.length-n-u);
+  let h = head(subjName(l.subjectId), `${esc(fmtDate(l.date))} · ${esc(l.pair)} пара · ${esc(l.kind||'')}${l.room?' · ауд. '+esc(l.room):''} <button class="back" data-act="editlesson" data-id="${esc(l.id)}">изменить</button>`, 1) + `
     <div class="bar">
       <div class="bartrack">
         <div class="barfill" style="width:${was/tot*100}%"></div>
@@ -231,15 +258,15 @@ function viewWorks(){
   let h = head('Сдачи и дедлайны') + `</header>`;
   if(!S.works.length) h += `<div class="empty">Работ пока нет.<br>Добавь лабу, РГР или контрольную — и отмечай, кто сдал.</div>`;
   const today = todayISO();
-  const sorted = S.works.slice().sort((a,b)=>(a.due||'9999')<(b.due||'9999')?-1:1);
+  const sorted = S.works.slice().sort((a,b)=>String(a.due||'9999').localeCompare(String(b.due||'9999')));
   h += `<ul>`;
   sorted.forEach(w=>{
     const m = S.subs[w.id]||{};
     let y=0; S.students.forEach(s=>{ if((m[s.id]||{}).s==='y') y++; });
     const late = w.due && w.due < today;
     h += `<li class="card">
-      <div class="lesson" data-act="openwork" data-id="${w.id}">
-        <span class="t"><b>${esc(w.name)}</b><span>${esc(subjName(w.subjectId))}${w.due?' · до '+fmtDate(w.due):''}</span></span>
+      <div class="lesson" data-act="openwork" data-id="${esc(w.id)}">
+        <span class="t"><b>${esc(w.name)}</b><span>${esc(subjName(w.subjectId))}${w.due?' · до '+esc(fmtDate(w.due)):''}</span></span>
         <span class="chip ${y===S.students.length?'ok':late?'bad':''}">${y}/${S.students.length}</span>
       </div>
       <div class="bar"><div class="bartrack"><div class="barfill" style="width:${y/(S.students.length||1)*100}%"></div></div></div>
@@ -254,7 +281,7 @@ function viewWork(){
   const m = subsOf(w.id);
   let y=0,n=0; S.students.forEach(s=>{ const v=(m[s.id]||{}).s; if(v==='y')y++; else if(v==='n')n++; });
   const tot=S.students.length||1;
-  let h = head(w.name, `${esc(subjName(w.subjectId))}${w.due?' · дедлайн '+fmtDate(w.due):''}`, 1) + `
+  let h = head(w.name, `${esc(subjName(w.subjectId))}${w.due?' · дедлайн '+esc(fmtDate(w.due)):''}`, 1) + `
     <div class="bar">
       <div class="bartrack"><div class="barfill" style="width:${y/tot*100}%"></div>
       <div class="barfill bad" style="width:${n/tot*100}%"></div></div>
@@ -429,7 +456,7 @@ async function loadCurriculum(){
 }
 function viewSemester(){
   const n=control=>curriculum.filter(r=>r.control===control).length;
-  let h=head('Семестр','1 курс · '+S.schedule.semester+' семестр · '+S.group)+'</header>';
+  let h=head('Семестр','1 курс · '+esc(S.schedule.semester)+' семестр · '+esc(S.group))+'</header>';
   h+='<div class="card semester-summary"><span>'+plural(n('Экзамен'),'экзамен','экзамена','экзаменов')+'</span><span>'+plural(n('Зачёт')+n('ЗачётСОценкой'),'зачёт','зачёта','зачётов')+'</span><span>'+curriculum.filter(r=>r.extra).length+' курсовых</span><span>'+curriculum.reduce((s,r)=>s+r.ze,0)+' з.е.</span></div><p class="hint">По дисциплинам, подтверждённым расписанием. Часы: лекции / лабораторные / практические.</p><ul>';
   for(const r of curriculum)h+='<li class="card"><div class="grp">'+esc(r.code)+' · '+r.ze+' з.е.</div><div class="fio"><b>'+esc(r.name)+'</b></div><div class="chips"><span class="chip '+(r.control==='Экзамен'?'semester-exam':r.control==='ЗачётСОценкой'?'warn':'ok')+'">'+(r.control==='ЗачётСОценкой'?'Зачёт с оценкой':esc(r.control))+'</span>'+(r.extra?'<span class="chip warn">'+esc(r.extra)+'</span>':'')+'</div><p class="hint">Лек: '+r.lek+' · Лаб: '+r.lab+' · Пр: '+r.pr+' ч.<br>Кафедра '+esc(r.kafedra)+'</p></li>';
   return h+'</ul>';
@@ -496,14 +523,23 @@ function bgtuCurrentWeekForDate(iso){
   return Math.abs(weeks)%2 ? (base==='odd'?'even':'odd') : base;
 }
 
+function skipBgtuLesson(iso,lesson){
+  if(!iso||!lesson||lesson.source!=='bgtu')return;
+  S.bgtuSkipped=S.bgtuSkipped||{};
+  const list=S.bgtuSkipped[iso]||(S.bgtuSkipped[iso]=[]);
+  const key=JSON.stringify([lesson.subjectId||'',lesson.pair||'',lesson.time||'',lesson.kind||'',lesson.room||'',lesson.teacherId||'']);
+  if(!list.includes(key))list.push(key);
+}
 function ensureBGTULessonsForDate(iso){
-
   const week = bgtuCurrentWeekForDate(iso);
-  const dow = dowOf(iso);
+  const dow = dowOf(iso) || 7;
   const rows = bgtuTpls(week).filter(t=>t.dow===dow).sort((a,b)=>(a.pair||99)-(b.pair||99));
   if(!rows.length) return 0;
+  const skipped = new Set((S.bgtuSkipped&&S.bgtuSkipped[iso])||[]);
   let made=0;
   for(const t of rows){
+    const tKey = JSON.stringify([t.subjectId||'',t.pair||'',t.time||'',t.kind||'',t.room||'',t.teacherId||'']);
+    if(skipped.has(tKey)) continue;
     const exists=S.lessons.some(l=>l.date===iso && l.source==='bgtu' && l.time===t.time && l.subjectId===t.subjectId && l.week===week);
     if(exists) continue;
     S.lessons.push({id:uid('l'),date:iso,pair:t.pair,subjectId:t.subjectId,kind:t.kind||'',room:t.room||'',teacherId:t.teacherId||'',week,time:t.time||'',source:'bgtu'});
@@ -666,7 +702,8 @@ async function loadScheduleSnapshot(){
     S.schedule.lastSyncAt=new Date(data.fetchedAt).toLocaleString('ru-RU');
     S.schedule.contentHash=data.contentHash||null;
     S.schedule.lastError='';
-    save();render();
+    if(!same)save();
+    render();
   }catch{
     // Offline/missing fallback never overwrites existing lessons or shows a toast.
     if(S===targetState)render();
@@ -710,7 +747,7 @@ function viewBGTU(){
     <p class="bgtu-source">${esc(m.profile||'Системы искусственного интеллекта и обработка больших данных')} · ${esc(m.code||'09.03.02')} · ${esc(m.form||'Очное')}</p>
     <div class="bgtu-meta">
       <span class="chip">${esc(m.year||'2026-2027')}</span>
-      <span class="chip">${m.semester||1} семестр</span>
+      <span class="chip">${esc(m.semester||1)} семестр</span>
       <span class="chip">${esc(m.education||'бакалавр')}</span>
     </div>
     <div class="bgtu-week">
@@ -780,7 +817,8 @@ function loadTeachers(){
 function teacherDetails(name){
   const info=teacherDirectory[teacherKey(name)];
   if(!info)return '';
-  return '<small>'+esc(info.full)+'</small><small><a href="'+esc(info.url)+'" target="_blank" rel="noopener noreferrer">Страница БГТУ ↗</a></small>';
+  const href=safeTeacherUrl(info.url);
+  return '<small>'+esc(info.full)+'</small>'+(href?'<small><a href="'+esc(href)+'" target="_blank" rel="noopener noreferrer">Страница БГТУ ↗</a></small>':'');
 }
 function subjectTeachers(subjectId){
   const teachers=new Map();
@@ -922,7 +960,7 @@ function doImport(){
   } else {
     const ls = lessonsOn(curDate);
     if(!ls.length) return toast('На ' + fmtDate(curDate) + ' пар нет');
-    const l = ls[0];
+    const l = ls.find(x=>x.id===ctx.importLesson) || ls[0];
     const a = attOf(l.id);
     let k=0;
     rows.forEach(r=>{ if(!r.match) return;
@@ -982,7 +1020,7 @@ document.addEventListener('click', async e=>{
 
   switch(act){
     case 'back': view=null; ctx={...ctx, rows:null}; break;
-    case 'dshift': { const d=new Date(curDate+'T12:00:00'); d.setDate(d.getDate()+ +btn.dataset.v);
+    case 'dshift': { const d=new Date(curDate+'T12:00:00Z'); d.setUTCDate(d.getUTCDate()+ +btn.dataset.v);
       curDate=d.toISOString().slice(0,10); break; }
     case 'today': curDate=todayISO(); break;
 
@@ -1020,8 +1058,14 @@ document.addEventListener('click', async e=>{
       const kind = await askText('Тип: '+KINDS.join(' / '), l.kind||''); if(kind===null) return;
       const room = await askText('Аудитория (можно пусто)', l.room||''); if(room===null) return;
       const date = await askText('Дата в формате ГГГГ-ММ-ДД', l.date); if(date===null) return;
+      const origDate=l.date, origPair=l.pair;
+      if(l.source==='bgtu'){ skipBgtuLesson(origDate,l); l.source='manual'; }
       l.subjectId = p.id;
-      l.pair = +pair || l.pair;
+      l.pair = Math.min(8,Math.max(1,Math.round(+pair)||l.pair));
+      if(l.pair!==origPair){
+        const slots={1:['08:00','09:35'],2:['09:45','11:20'],3:['11:30','13:05'],4:['13:20','14:55'],5:['15:05','16:40'],6:['16:50','18:25'],7:['18:40','20:05'],8:['20:10','21:35']};
+        l.time=slots[l.pair]?slots[l.pair][0]+' - '+slots[l.pair][1]:'';
+      }
       l.kind = kind.trim();
       l.room = room.trim();
       if(/^\d{4}-\d{2}-\d{2}$/.test(date.trim())){
@@ -1030,12 +1074,14 @@ document.addEventListener('click', async e=>{
       } else if(date.trim() !== l.date){ toast('Дату не понял — оставил прежнюю'); }
       save(); break; }
     case 'dellesson': if(await askConfirm('Удалить пару вместе с отметками?')){
-      const id=btn.dataset.id; S.lessons=S.lessons.filter(l=>l.id!==id); delete S.att[id]; save(); } break;
+      const id=btn.dataset.id; const victim=S.lessons.find(l=>l.id===id);
+      if(victim&&victim.source==='bgtu') skipBgtuLesson(victim.date,victim);
+      S.lessons=S.lessons.filter(l=>l.id!==id); delete S.att[id]; save(); } break;
     case 'fromtpl': {
-      const d=dowOf(curDate);
+      const d=dowOf(curDate)||7;
       const selectedWeek = bgtuCurrentWeekForDate(curDate);
       const rows=S.tpl.filter(t=>t.dow===d && (!t.week || t.week===selectedWeek));
-      if(!rows.length) return toast('В шаблоне нет пар на '+DOW[d]);
+      if(!rows.length) return toast('В шаблоне нет пар на '+DOW[d%7]);
       let k=0;
       rows.forEach(t=>{ if(S.lessons.some(l=>l.date===curDate && l.pair===t.pair)) return;
         S.lessons.push({id:uid('l'),date:curDate,pair:t.pair,subjectId:t.subjectId,kind:t.kind,room:t.room,teacherId:t.teacherId||'',week:t.week||selectedWeek,time:t.time||'',source:t.source==='bgtu'?'bgtu':'manual'}); k++; });
@@ -1061,8 +1107,9 @@ document.addEventListener('click', async e=>{
       const pick=await askText('Предмет — номер:\n'+list,'1'); if(!pick) return;
       const p=S.subjects[+pick-1]; if(!p) return toast('Нет такого номера');
       const name=await askText('Название работы','Лабораторная 1'); if(!name) return;
-      const due=await askText('Дедлайн в формате ГГГГ-ММ-ДД (можно пусто)','')||'';
-      S.works.push({id:uid('w'),subjectId:p.id,name:name.trim(),due:due.trim()}); save(); break; }
+      const due=(await askText('Дедлайн в формате ГГГГ-ММ-ДД (можно пусто)','')||'').trim();
+      if(due && !validISO(due)) return toast('Дедлайн не похож на дату ГГГГ-ММ-ДД');
+      S.works.push({id:uid('w'),subjectId:p.id,name:name.trim(),due}); save(); break; }
     case 'delwork': if(await askConfirm('Удалить работу вместе с отметками?')){
       delete S.subs[ctx.work]; S.works=S.works.filter(w=>w.id!==ctx.work); view=null; save(); } break;
     case 'workreport': { const w=S.works.find(x=>x.id===ctx.work); const m=S.subs[w.id]||{};
@@ -1088,7 +1135,14 @@ document.addEventListener('click', async e=>{
       S.students.push({id:uid('s'),fio:fio.trim(),phone:'',tg:'',note:''});
       S.students.sort((a,b)=>a.fio.localeCompare(b.fio,'ru')); save(); break; }
     case 'delstud': if(await askConfirm('Удалить человека из группы?')){
-      S.students=S.students.filter(x=>x.id!==ctx.stud); view=null; save(); } break;
+      const delId=ctx.stud;
+      S.students=S.students.filter(x=>x.id!==delId);
+      Object.values(S.att||{}).forEach(m=>{if(m)delete m[delId];});
+      Object.values(S.subs||{}).forEach(m=>{if(m)delete m[delId];});
+      Object.values(S.pays||{}).forEach(m=>{if(m)delete m[delId];});
+      if(S.duty?.log)S.duty.log=S.duty.log.filter(r=>r.studentId!==delId);
+      if(S.students.length)S.duty.idx=(S.duty.idx||0)%S.students.length;else S.duty.idx=0;
+      view=null; save(); } break;
     case 'msgstud': { const s=stud(ctx.stud); const {n,u}=missCount(s.id); const dw=debtWorks(s.id);
       copy(`${s.fio}\nПропуски: ${n} Н, ${u} У\nНе сдано: ${dw.length?dw.map(w=>w.name).join(', '):'всё сдано'}\n`+
         `Долг по сборам: ${fundDebt(s.id)} ₽`,'Сводка в буфере'); return; }
@@ -1151,15 +1205,16 @@ document.addEventListener('click', async e=>{
 document.addEventListener('change', e=>{
   const t=e.target, act=t.dataset.act;
   const li=t.closest('li[data-id]'); const sid=li?li.dataset.id:null;
-  if(t.id==='curDate'){ if(!t.value)return; curDate=t.value; return render(); }
+  if(t.id==='curDate'){ if(!validISO(t.value))return; curDate=t.value; return render(); }
   if(t.id==='imode'){ ctx.imode=t.value; ctx.rows=null; return render(); }
-  if(act==='note'){ const m=subsOf(ctx.work); const c=m[sid]||(m[sid]={s:null,mark:'',note:''});
+  if(act==='importlesson'){ ctx.importLesson=t.value; return; }
+  if(act==='note'&&sid){ const m=subsOf(ctx.work); const c=m[sid]||(m[sid]={s:null,mark:'',note:''});
     c.mark=''; c.note=t.value.trim(); save(); return render(); }
-  if(act==='paysum'){ paysOf(ctx.fund)[sid]=+t.value||0; save(); return render(); }
-  if(act==='fphone'){ stud(ctx.stud).phone=t.value.trim(); save(); return; }
-  if(act==='ftg'){ stud(ctx.stud).tg=t.value.trim(); save(); return; }
-  if(act==='fnote'){ stud(ctx.stud).note=t.value.trim(); save(); return; }
-  if(act==='limit'){ S.limit=+t.value||3; save(); return; }
+  if(act==='paysum'&&sid){ paysOf(ctx.fund)[sid]=Math.max(0,+t.value||0); save(); return render(); }
+  if(act==='fphone'){ const s=stud(ctx.stud); if(s){ s.phone=t.value.trim(); save(); } return; }
+  if(act==='ftg'){ const s=stud(ctx.stud); if(s){ s.tg=t.value.trim(); save(); } return; }
+  if(act==='fnote'){ const s=stud(ctx.stud); if(s){ s.note=t.value.trim(); save(); } return; }
+  if(act==='limit'){ S.limit=Math.min(50,Math.max(1,+t.value||3)); save(); return; }
 });
 document.addEventListener('input', e=>{
   if(e.target.id==='q'){ ctx.q=e.target.value; const p=e.target.selectionStart; render();
@@ -1176,6 +1231,11 @@ function download(name, text, type){
   document.body.appendChild(a); a.click(); setTimeout(()=>{URL.revokeObjectURL(a.href); a.remove();},500);
   toast('Файл готов');
 }
+function csvCell(v){
+  let s=String(v==null?'':v);
+  if(/^[\s]*[=+\-@\t\r]/.test(s))s="'"+s;
+  return '"'+s.replace(/"/g,'""')+'"';
+}
 function exportAtt(){
   const ls=S.lessons.slice().sort((a,b)=> a.date===b.date ? a.pair-b.pair : (a.date<b.date?-1:1));
   if(!ls.length) return toast('Пар ещё нет');
@@ -1189,25 +1249,26 @@ function exportAtt(){
     const c=missCount(s.id);
     rows.push([i+1,s.fio,...cells,c.n,c.u]);
   });
-  download(`Посещаемость_${S.group}_${todayISO()}.csv`, rows.map(r=>r.join(';')).join('\n'));
+  download(`Посещаемость_${S.group}_${todayISO()}.csv`, rows.map(r=>r.map(csvCell).join(';')).join('\n'));
 }
 function exportWorks(){
   if(!S.works.length) return toast('Работ ещё нет');
   const rows=[['№','Студент',...S.works.map(w=>`${subjName(w.subjectId)}: ${w.name}`)]];
   S.students.forEach((s,i)=>{
     rows.push([i+1,s.fio,...S.works.map(w=>{ const c=(S.subs[w.id]||{})[s.id]||{};
-      return c.s==='y' ? (c.note||'сдал') : c.s==='n' ? 'не сдал' : ''; })]);
+      const label=[c.mark,c.note].filter(Boolean).join(' · ');
+      return c.s==='y' ? (label||'сдал') : c.s==='n' ? 'не сдал' : ''; })]);
   });
-  download(`Сдачи_${S.group}_${todayISO()}.csv`, rows.map(r=>r.map(x=>String(x).replace(/;/g,',')).join(';')).join('\n'));
+  download(`Сдачи_${S.group}_${todayISO()}.csv`, rows.map(r=>r.map(csvCell).join(';')).join('\n'));
 }
 function restore(){
   const inp=document.createElement('input'); inp.type='file'; inp.accept='.json,application/json';
   inp.onchange=()=>{ const f=inp.files[0]; if(!f) return;
     const fr=new FileReader();
     fr.onload=async()=>{ try{ const d=JSON.parse(fr.result);
-        if(!d.students) throw new Error('не тот файл');
+        if(!d||typeof d!=='object'||!Array.isArray(d.students)) throw new Error('не тот файл');
         if(!await askConfirm('Заменить все текущие данные содержимым файла?')) return;
-        S=Object.assign(fresh(),d); save(); view=null; render(); toast('Данные восстановлены');
+        S=sanitizeJournalState(d); save(); view=null; render(); toast('Данные восстановлены');
       }catch(e){ toast('Файл не подошёл'); } };
     fr.readAsText(f); };
   inp.click();

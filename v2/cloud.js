@@ -20,7 +20,7 @@
   strip.innerHTML='<div class="cloud-role">Староста</div><p id="cloud-strip-status" role="status" aria-live="polite"></p><details id="cloud-tools"><summary aria-label="Управление журналом"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01"/></svg></summary><label><input id="cloud-offline" type="checkbox"> Сохранять офлайн-копию на устройстве до выхода</label><div class="cloud-buttons"><button id="cloud-pull">Загрузить из облака</button><button id="cloud-push">Повторить сохранение</button><button id="cloud-import">Перенести данные с этого устройства</button><button id="cloud-draft">Скачать несохранённое</button><button id="cloud-logout">Выйти</button></div></details>';
   document.body.insertBefore(strip,document.getElementById('app'));
   const offline=document.getElementById('cloud-offline');
-  offline.onchange=async()=>{try{await localCopy.setEnabled(offline.checked);if(offline.checked&&ready)await localCopy.save(JSON.stringify(S));}catch{privacyError();}};
+  offline.onchange=async()=>{try{await localCopy.setEnabled(offline.checked);if(offline.checked&&ready){if(S.group)await store.set(KEY+'-offline-group',S.group);await localCopy.save(JSON.stringify(S));}else if(!offline.checked){await store.remove(KEY+'-offline-group');}}catch{privacyError();}};
   const recovery=document.createElement('button');recovery.textContent='Скачать черновик устройства';
   recovery.onclick=async()=>{const draft=await store.get(KEY+'-cloud-draft');if(!draft)return status('На этом устройстве черновика нет');download('starosta-device-draft.json',draft,'application/json');};
   document.querySelector('.cloud-buttons').append(recovery);
@@ -51,7 +51,7 @@
         method:'POST',headers:{'Content-Type':'application/json',apikey:window.STAROSTA_SUPABASE_KEY},
         body:JSON.stringify({access_key:token,operation:route==='/api/session'?'session':options.method==='PUT'?'write':'read',expected_revision:body.revision??null,payload:body.data??null})
       });
-      const result=await response.json();if(sessionToken!==token||requestEpoch!==sessionEpoch)throw new Error('Сессия изменена');if(!response.ok){const error=new Error(result.message||'Ошибка облачного хранилища');error.status=response.status;throw error;}return result;
+      let result;try{result=await response.json();}catch{throw new Error('Сервис вернул некорректный ответ ('+response.status+')');}if(sessionToken!==token||requestEpoch!==sessionEpoch)throw new Error('Сессия изменена');if(!response.ok){const error=new Error(result?.message||'Ошибка облачного хранилища');error.status=response.status;throw error;}return result;
     }
     const response=await fetch((window.STAROSTA_API||'')+route,{...options,cache:'no-store',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token,...options.headers},signal:AbortSignal.timeout(20000)});
     let data;try{data=await response.json();}catch{throw new Error('Сервер не подключён. Настрой адрес в config.js.');}
@@ -65,7 +65,11 @@
   async function pull(){
     const data=await api('/api/state');revision=data.revision;
     usePublicSchedule=data.usePublicSchedule!==false;
-    S=keepBgtu(data.data?Object.assign(fresh(),data.data):fresh());dirty=false;conflict=false;ready=true;
+    const base=data.data?(window.sanitizeJournalState?window.sanitizeJournalState(data.data):Object.assign(fresh(),data.data)):fresh();
+    S=keepBgtu(base);
+    const curGroup=String(S.group||data.groupId||'').trim();
+    try{const dg=await store.get(KEY+'-offline-group');if(dg&&curGroup&&dg!==curGroup){await localCopy.logout();offline.checked=false;}else if(offline.checked&&curGroup){await store.set(KEY+'-offline-group',curGroup);}}catch{}
+    dirty=false;conflict=false;ready=true;
     status(data.data?'Загружено из облака · редактирование разрешено':'Облако пустое · добавь группу или перенеси данные устройства');
     permissions();render();await loadScheduleSnapshot();
   }
@@ -84,22 +88,24 @@
   };
   window.cloudInit=async()=>{localBackup=JSON.parse(JSON.stringify(S));offline.checked=await localCopy.init();S=fresh();permissions();status('Без ключа доступно расписание БГТУ. Журнал группы откроется после входа.');loadScheduleSnapshot();};
   document.getElementById('cloud-login').onsubmit=async e=>{
-    e.preventDefault();const loginEpoch=++sessionEpoch;
+    e.preventDefault();if(dlg._busy)return;
+    const keyInput=document.getElementById('cloud-key'),err=document.getElementById('cloud-error');
+    const entered=keyInput.value.trim();
+    if(!entered){err.textContent='Введи ключ доступа';err.hidden=false;keyInput.focus();return;}
+    dlg._busy=true;const loginEpoch=++sessionEpoch;
     ready=false;dirty=false;conflict=false;refreshPending=null;clearTimeout(timer);
     S=fresh();ctx={};scheduleLoading=false;
-    const keyInput=document.getElementById('cloud-key');
-    token=keyInput.value.trim();keyInput.value='';status('Проверяю ключ…');
-    const err=document.getElementById('cloud-error');
+    token=entered;keyInput.value='';status('Проверяю ключ…');
     dlg.setAttribute('aria-busy','true');
     try{const session=await api('/api/session');usePublicSchedule=session.usePublicSchedule!==false;status('Загружаю журнал…');err.hidden=true;await pull();if(loginEpoch===sessionEpoch){dlg.close('ok');}}
     catch(error){if(loginEpoch!==sessionEpoch)return;token='';ready=false;usePublicSchedule=true;S=keepBgtu(fresh());permissions();render();status('Вход старосты');err.textContent=error.message;err.hidden=false;keyInput.focus();}
-    finally{if(loginEpoch===sessionEpoch)dlg.removeAttribute('aria-busy');}
+    finally{dlg._busy=false;if(loginEpoch===sessionEpoch)dlg.removeAttribute('aria-busy');}
   };
   document.getElementById('cloud-pull').onclick=async()=>{if(writing)return status('Дождись завершения сохранения');if(dirty&&!await askConfirm('Заменить несохранённые изменения облачной версией? Сначала можно скачать их.'))return;try{await pull();}catch(e){status(e.message);}};
   document.getElementById('cloud-push').onclick=()=>push();
   document.getElementById('cloud-draft').onclick=()=>download('starosta-draft-'+todayISO()+'.json',JSON.stringify(S),'application/json');
-  document.getElementById('cloud-import').onclick=async()=>{if(!window.cloudCanEdit())return;if(!await askConfirm('Заменить общий журнал данными, сохранёнными на этом устройстве до входа?'))return;S=JSON.parse(JSON.stringify(localBackup));save();render();};
-  document.getElementById('cloud-logout').onclick=async()=>{if(writing)return status('Дождись завершения сохранения');if(dirty&&!await askConfirm('Выйти с несохранёнными изменениями? Сначала можно скачать их.'))return;token='';ready=false;dirty=false;conflict=false;usePublicSchedule=true;sessionEpoch++;refreshPending=null;clearTimeout(timer);S=keepBgtu(fresh());localBackup=null;view=null;ctx={};scheduleLoading=false;void loadScheduleSnapshot();offline.checked=false;permissions();render();try{await localCopy.logout();status('Выход выполнен · журнал и копия устройства очищены');}catch{privacyError();}};
+  document.getElementById('cloud-import').onclick=async()=>{if(!window.cloudCanEdit())return;if(!localBackup||(!localBackup.students?.length&&!localBackup.lessons?.length&&!localBackup.works?.length&&!localBackup.funds?.length))return toast('На этом устройстве нет локальных данных для переноса');if(!await askConfirm('Заменить общий журнал данными, сохранёнными на этом устройстве до входа?'))return;S=window.sanitizeJournalState?window.sanitizeJournalState(localBackup):JSON.parse(JSON.stringify(localBackup));save();render();};
+  document.getElementById('cloud-logout').onclick=async()=>{if(writing)return status('Дождись завершения сохранения');if(dirty&&!await askConfirm('Выйти с несохранёнными изменениями? Сначала можно скачать их.'))return;token='';ready=false;dirty=false;conflict=false;usePublicSchedule=true;sessionEpoch++;refreshPending=null;clearTimeout(timer);S=keepBgtu(fresh());localBackup=null;tab='pairs';view=null;ctx={};scheduleLoading=false;void loadScheduleSnapshot();offline.checked=false;try{await store.remove(KEY+'-offline-group');}catch{}permissions();render();try{await localCopy.logout();status('Выход выполнен · журнал и копия устройства очищены');}catch{privacyError();}};
   window.addEventListener('beforeunload',e=>{if(dirty||writing){e.preventDefault();e.returnValue='';}});
   // S is the session-only cache. Never clear it while revalidating.
   async function refreshJournal(){
@@ -112,7 +118,7 @@
         if(epoch!==sessionEpoch||!ready||dirty||writing||conflict||window.modalPending||document.activeElement?.matches('input,textarea,select')||revision!==requestedRevision||edits!==editVersion)return;
         if(data.revision!==revision){
           revision=data.revision;usePublicSchedule=data.usePublicSchedule!==false;
-          S=keepBgtu(Object.assign(fresh(),data.data||{}));render();
+          S=keepBgtu(data.data?(window.sanitizeJournalState?window.sanitizeJournalState(data.data):Object.assign(fresh(),data.data)):fresh());render();
         }
         status('Данные актуальны');
       }catch{
