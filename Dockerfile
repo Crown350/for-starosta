@@ -3,15 +3,16 @@ FROM node:22-alpine
 WORKDIR /app
 
 COPY package.json server.js cloud-server.js site-files.json ./
-COPY index.html app.js dialogs.js cloud.js local-copy.js config.js api-transport.js ui-mode.js whats-new.js sw.js manifest.webmanifest schedule.json ./
+COPY index.html app.js dialogs.js cloud.js local-copy.js config.js api-transport.js ui-mode.js whats-new.js sw.js manifest.webmanifest schedule.json teachers-schedule.json ./
 COPY icon-180.png icon-192.png icon-512.png ./
-COPY data ./data
+COPY scripts ./scripts
+COPY data/curriculum.json ./data/curriculum.json
 COPY vendor ./vendor
 COPY v2 ./v2
 COPY v3 ./v3
 COPY club ./club
 
-RUN mkdir -p /data && chown -R node:node /app /data
+RUN mkdir -p /data && chmod 700 /data && chown -R node:node /data
 
 USER node
 

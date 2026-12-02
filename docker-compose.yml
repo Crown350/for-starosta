@@ -4,7 +4,7 @@ services:
     container_name: starosta-app
     restart: unless-stopped
     ports:
-      - "${STAROSTA_PORT:-8787}:8787"
+      - "${STAROSTA_BIND:-127.0.0.1}:${STAROSTA_PORT:-8787}:8787"
     environment:
       HOST: "0.0.0.0"
       PORT: "8787"

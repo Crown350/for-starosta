@@ -7,8 +7,9 @@ mock
 supabase
 yandex
 security
-scripts
 local-private
+data/state.json
+data/*-cache.json
 backup
 backups
 *.log

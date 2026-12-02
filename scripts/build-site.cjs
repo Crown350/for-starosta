@@ -9,15 +9,18 @@ if(!hostedPreview&&!process.argv.includes('--local')&&[legal.terms,legal.policy,
 // A fresh directory prevents a removed asset from surviving a later build.
 fs.rmSync(output,{recursive:true,force:true});
 for(const file of files){
-  if(path.isAbsolute(file)||file.split('/').includes('..'))throw Error('Invalid publish path');
-  const target=path.join(output,file);
+  if(typeof file!=='string'||file.includes('\\')||path.isAbsolute(file))throw Error('Invalid publish path');
+  const target=path.resolve(output,file),source=path.resolve(root,file);
+  const relTarget=path.relative(output,target),relSource=path.relative(root,source);
+  if(!relTarget||relTarget.startsWith('..')||path.isAbsolute(relTarget)||!relSource||relSource.startsWith('..')||path.isAbsolute(relSource))throw Error('Invalid publish path');
   fs.mkdirSync(path.dirname(target),{recursive:true});
-  const source=path.join(root,file);
   if(hostedPreview&&file==='club/index.html'){
-    const html=fs.readFileSync(source,'utf8')
+    const orig=fs.readFileSync(source,'utf8');
+    const html=orig
       .replace("connect-src 'self';","connect-src 'self' "+new URL(hostedApi).origin+";")
       .replace('<meta name="referrer"', '<meta name="starosta-club-api" content="'+hostedApi+'">\n<meta name="referrer"')
       .replace('подключение к локальному API','подключение к серверу клуба');
+    if(html===orig||!html.includes(hostedApi))throw Error('Failed to patch club/index.html for hosted preview');
     fs.writeFileSync(target,html,'utf8');
   }else fs.copyFileSync(source,target);
 }
