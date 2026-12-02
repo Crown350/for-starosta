@@ -43,7 +43,7 @@ test('v3/sw.js precaches all v3 and club assets and keeps offline navigation ins
   vm.runInNewContext(read('v3/sw.js'), {
     URL, Response, fetch: async () => { throw Error('offline'); },
     self: { location: { href: origin + 'v3/sw.js' }, addEventListener: (name, fn) => { handlers[name] = fn; }, skipWaiting: async () => {}, clients: { claim: async () => {} } },
-    caches: { open: async name => { assert.equal(name, 'starosta-v3-v9'); return cache; }, keys: async () => ['starosta-v3-v8', 'starosta-v3-v9', 'starosta-new-v1'], delete: async name => deleted.push(name) }
+    caches: { open: async name => { assert.equal(name, 'starosta-v3-v12'); return cache; }, keys: async () => ['starosta-v3-v11', 'starosta-v3-v12', 'starosta-new-v1'], delete: async name => deleted.push(name) }
   });
   const dispatch = async (name, extra = {}) => {
     let result;
@@ -51,7 +51,7 @@ test('v3/sw.js precaches all v3 and club assets and keeps offline navigation ins
     return result;
   };
   await dispatch('activate');
-  assert.deepEqual(deleted, ['starosta-v3-v8']);
+  assert.deepEqual(deleted, ['starosta-v3-v11']);
   await dispatch('install');
   for (const dir of ['v3/', 'club/']) {
     const html = read(dir + 'index.html');
@@ -217,4 +217,87 @@ test('v3 animation system defines motion tokens, reduced-motion guard, and anima
   assert.ok(css.includes('mask-image: radial-gradient('));
   assert.ok(css.includes('.bw-orb'));
   assert.ok(app.includes("data-act=\"settheme\""));
+});
+
+test('v3 teachers schedule tab, table columns, guest safeActions, and snapshot work cleanly', async () => {
+  const app = read('v3/app.js');
+  const cloud = read('v3/cloud.js');
+  const css = read('v3/styles.css');
+  assert.ok(app.includes('data-act="goteacherschedule"'));
+  assert.ok(app.includes('Расписание преподавателей'));
+  assert.ok(app.includes('function viewTeacherSchedule()'));
+  assert.ok(app.includes('function renderTeacherScheduleResultsHtml()'));
+  assert.ok(app.includes('Преподаватель'));
+  assert.ok(app.includes('Пара'));
+  assert.ok(app.includes('Время'));
+  assert.ok(app.includes('Кабинет'));
+  assert.ok(css.includes('.tsched-table'));
+  for (const act of ['goteacherschedule', 'syncteachers', 'tsscope', 'tsweek', 'tsdow', 'tssort', 'tsclear', 'tsmore', 'tsalldays']) {
+    assert.ok(cloud.includes(`'${act}'`), 'missing safeAction ' + act);
+  }
+
+  const { shortTeacherName, cleanGroups, validateTeacherScheduleSnapshot } = require('../scripts/collect-teachers-schedule.cjs');
+  assert.equal(shortTeacherName('Алейникова Алина Олеговна'), 'Алейникова А. О.');
+  assert.equal(cleanGroups('О-26-ИСТ-сии-Б. О-26-ИСТ-пи-Б.'), 'О-26-ИСТ-сии-Б, О-26-ИСТ-пи-Б');
+
+  const bundled = JSON.parse(read('teachers-schedule.json'));
+  const valid = validateTeacherScheduleSnapshot(bundled);
+  assert.ok(valid && valid.teacherCount > 50 && valid.lessonCount > 500);
+
+  const { getTeachersSchedule } = require('../server.js');
+  const served = await getTeachersSchedule({});
+  assert.equal(served.ok, true);
+  assert.ok(Array.isArray(served.teachers) && served.teachers.length > 50);
+
+  // Execute the actual V3 teachers schedule rendering & filtering runtime against the real snapshot
+  const listeners = {};
+  const els = {
+    app: { innerHTML: '', querySelector: () => null, querySelectorAll: () => [], classList: { add() {}, remove() {} } },
+    nav: { innerHTML: '' },
+    toast: { textContent: '', classList: { add() {}, remove() {} } }
+  };
+  const doc = {
+    documentElement: { dataset: {}, style: {} },
+    body: { dataset: {}, classList: { toggle() {}, add() {}, remove() {} } },
+    getElementById: id => els[id] || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: (t, fn) => { (listeners[t] ||= []).push(fn); }
+  };
+  const win = {
+    innerWidth: 1200,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {},
+    requestAnimationFrame: cb => cb(),
+    cloudHasSession: () => false,
+    cloudCanEdit: () => false
+  };
+  const sandbox = {
+    window: win, document: doc, navigator: {},
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    URL, AbortController, setTimeout, clearTimeout, Date, Math, JSON, Set, Map, Array, Object, Number, String, RegExp, Error, Promise,
+    fetch: async url => {
+      if (String(url).includes('teachers-schedule')) return { ok: true, status: 200, json: async () => bundled };
+      return { ok: false, status: 404, json: async () => ({}) };
+    }
+  };
+  win.window = win;
+  vm.runInNewContext(app, sandbox);
+  // Load via real loadTeacherSchedules and render every view/filter/sort combination
+  const loaded = await vm.runInContext('loadTeacherSchedules(false)', sandbox);
+  assert.ok(loaded && loaded.teachers.length > 50);
+  vm.runInContext("view = 'tsched'; ctx = {}; ensureTschedCtx(); ctx.tsdow = '1'; ctx.tsweek = 'odd';", sandbox);
+  const html1 = vm.runInContext('viewTeacherSchedule()', sandbox);
+  assert.ok(html1.includes('<table class="tsched-table">'));
+  assert.ok(html1.includes('ts-pair-num'));
+  assert.ok(html1.includes('room-pill'));
+  // Search by numeric room code must work (digits preserved!)
+  const roomRows = vm.runInContext("ctx.tsq = '213'; ctx.tsdow = 'all'; ctx.tsweek = 'both'; collectTschedRows()", sandbox);
+  assert.ok(roomRows.length > 0, 'numeric room search should match');
+  // Test all sort modes & refreshing state render without throwing
+  for (const sort of ['teacher', 'pair', 'room']) {
+    const out = vm.runInContext(`ctx.tssort = '${sort}'; teacherScheduleRefreshing = true; viewTeacherSchedule()`, sandbox);
+    assert.ok(out.includes('Сбор с БГТУ…'));
+  }
+  vm.runInContext('teacherScheduleRefreshing = false;', sandbox);
 });

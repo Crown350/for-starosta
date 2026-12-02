@@ -10,7 +10,7 @@
     'openatt', 'attfilter', 'attreport', 'daysum',
     'openwork', 'workreport', 'openfund', 'fundreport',
     'openstud', 'msgstud', 'risk',
-    'syncbgtu', 'gobgtu', 'gosemester', 'openbgtu', 'godir', 'gotpl',
+    'syncbgtu', 'gobgtu', 'goteacherschedule', 'syncteachers', 'tsscope', 'tsweek', 'tsdow', 'tssort', 'tsclear', 'tsmore', 'tsalldays', 'gosemester', 'openbgtu', 'godir', 'gotpl',
     'csvatt', 'csvworks', 'backup', 'cloudlogin', 'cloudtools', 'cloudconflict'
   ]);
 
@@ -91,7 +91,12 @@
   offline.onchange = async () => {
     try {
       await localCopy.setEnabled(offline.checked);
-      if (offline.checked && ready) await localCopy.save(JSON.stringify(S));
+      if (offline.checked && ready) {
+        if (S.group) await store.set(KEY + '-offline-group', S.group);
+        await localCopy.save(JSON.stringify(S));
+      } else if (!offline.checked) {
+        await store.remove(KEY + '-offline-group');
+      }
       toast(offline.checked ? 'Офлайн-копия включена' : 'Офлайн-копия удалена');
     } catch {
       privacyError();
@@ -156,10 +161,11 @@
           payload: body.data ?? null
         })
       });
-      const result = await response.json();
+      let result;
+      try { result = await response.json(); } catch { throw new Error('Сервис вернул некорректный ответ (' + response.status + ')'); }
       if (sessionToken !== token || requestEpoch !== sessionEpoch) throw new Error('Сессия изменена');
       if (!response.ok) {
-        const error = new Error(result.message || 'Ошибка облачного хранилища');
+        const error = new Error(result?.message || 'Ошибка облачного хранилища');
         error.status = response.status;
         throw error;
       }
@@ -190,7 +196,18 @@
     const data = await api('/api/state');
     revision = data.revision;
     usePublicSchedule = data.usePublicSchedule !== false;
-    S = keepBgtu(data.data ? Object.assign(fresh(), data.data) : fresh());
+    const base = data.data ? (window.sanitizeJournalState ? window.sanitizeJournalState(data.data) : Object.assign(fresh(), data.data)) : fresh();
+    S = keepBgtu(base);
+    const curGroup = String(S.group || data.groupId || '').trim();
+    try {
+      const draftGroup = await store.get(KEY + '-offline-group');
+      if (draftGroup && curGroup && draftGroup !== curGroup) {
+        await localCopy.logout();
+        offline.checked = false;
+      } else if (offline.checked && curGroup) {
+        await store.set(KEY + '-offline-group', curGroup);
+      }
+    } catch {}
     dirty = false; conflict = false; ready = true;
     lastSavedAt = new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
     status(data.data ? 'Загружено из облака · редактирование разрешено' : 'Облако пустое · добавь группу или перенеси данные');
@@ -265,14 +282,24 @@
 
   document.getElementById('cloud-login').onsubmit = async e => {
     e.preventDefault();
+    if (dlg._busy) return;
+    const keyInput = document.getElementById('cloud-key');
+    const err = document.getElementById('cloud-error');
+    const entered = keyInput.value.trim();
+    if (!entered) {
+      err.textContent = 'Введи ключ доступа';
+      err.hidden = false;
+      if (typeof pulseClass === 'function') pulseClass(keyInput, 'is-shaking', 320);
+      keyInput.focus();
+      return;
+    }
+    dlg._busy = true;
     const loginEpoch = ++sessionEpoch;
     ready = false; dirty = false; conflict = false; refreshPending = null; clearTimeout(timer);
     S = fresh(); ctx = {}; scheduleLoading = false;
-    const keyInput = document.getElementById('cloud-key');
-    token = keyInput.value.trim();
+    token = entered;
     keyInput.value = '';
     status('Проверяю ключ…');
-    const err = document.getElementById('cloud-error');
     dlg.setAttribute('aria-busy', 'true');
     try {
       const session = await api('/api/session');
@@ -292,6 +319,7 @@
       if (typeof pulseClass === 'function') pulseClass(keyInput, 'is-shaking', 320);
       keyInput.focus();
     } finally {
+      dlg._busy = false;
       if (loginEpoch === sessionEpoch) dlg.removeAttribute('aria-busy');
     }
   };
@@ -318,8 +346,11 @@
   };
   document.getElementById('cloud-import').onclick = async () => {
     if (!window.cloudCanEdit()) return;
+    if (!localBackup || (!localBackup.students?.length && !localBackup.lessons?.length && !localBackup.works?.length && !localBackup.funds?.length)) {
+      return toast('На этом устройстве нет локальных данных для переноса');
+    }
     if (!await askConfirm('Заменить общий журнал данными, сохранёнными на этом устройстве до входа?', { danger: true })) return;
-    S = JSON.parse(JSON.stringify(localBackup));
+    S = window.sanitizeJournalState ? window.sanitizeJournalState(localBackup) : JSON.parse(JSON.stringify(localBackup));
     save(); render();
     closeDlg(toolsDlg);
   };
@@ -328,9 +359,10 @@
     if (dirty && !await askConfirm('Выйти с несохранёнными изменениями? Сначала можно скачать их.', { danger: true })) return;
     token = ''; ready = false; dirty = false; conflict = false; usePublicSchedule = true;
     sessionEpoch++; refreshPending = null; clearTimeout(timer);
-    S = keepBgtu(fresh()); localBackup = null; view = null; ctx = {}; scheduleLoading = false;
+    S = keepBgtu(fresh()); localBackup = null; tab = 'pairs'; view = null; ctx = {}; scheduleLoading = false;
     void loadScheduleSnapshot();
     offline.checked = false;
+    try { await store.remove(KEY + '-offline-group'); } catch {}
     if (toolsDlg.open) closeDlg(toolsDlg);
     if (conflictDlg.open) closeDlg(conflictDlg);
     permissions(); render();
@@ -361,7 +393,7 @@
         if (data.revision !== revision) {
           revision = data.revision;
           usePublicSchedule = data.usePublicSchedule !== false;
-          S = keepBgtu(Object.assign(fresh(), data.data || {}));
+          S = keepBgtu(data.data ? (window.sanitizeJournalState ? window.sanitizeJournalState(data.data) : Object.assign(fresh(), data.data)) : fresh());
           render();
         }
         status('Данные актуальны');
