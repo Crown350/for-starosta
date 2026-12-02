@@ -297,23 +297,37 @@ function hasUnsafeObjectKeys(val) {
 }
 
 function buildRuntimeConfigJs() {
-  const useCloud = process.env.STAROSTA_USE_CLOUD_CONFIG === '1' || !!process.env.STAROSTA_SUPABASE_URL;
-  if (!useCloud) {
+  const hasLocalKeys = Boolean(process.env.OWNER_KEY || process.env.DEPUTY_KEY);
+  const hasCloudEnv = Boolean(process.env.STAROSTA_SUPABASE_URL || process.env.STAROSTA_API || process.env.STAROSTA_YANDEX_FUNCTION_URL);
+  const wantCloudConfig = process.env.STAROSTA_USE_CLOUD_CONFIG === '1';
+  const forceLocalOnly = process.env.STAROSTA_USE_CLOUD_CONFIG === '0' || process.env.STAROSTA_LOCAL_ONLY === '1';
+  const staticSched = process.env.STAROSTA_STATIC_SCHEDULE === '1' || process.env.STAROSTA_STATIC_SCHEDULE === 'true';
+
+  if ((hasLocalKeys && !hasCloudEnv && !wantCloudConfig) || (forceLocalOnly && !hasCloudEnv && !wantCloudConfig)) {
     return '// Self-hosted server config: keeps access keys and schedule traffic local.\n'
       + "window.STAROSTA_API = '';\n"
       + "window.STAROSTA_SUPABASE_URL = '';\n"
       + "window.STAROSTA_SUPABASE_FALLBACK_URL = '';\n"
       + "window.STAROSTA_SUPABASE_KEY = '';\n"
-      + "window.STAROSTA_STATIC_SCHEDULE = false;\n"
+      + `window.STAROSTA_STATIC_SCHEDULE = ${staticSched};\n`
       + "window.STAROSTA_YANDEX_FUNCTION_URL = '';\n";
   }
+
+  if (!hasCloudEnv) {
+    if (process.env.STAROSTA_STATIC_SCHEDULE != null && process.env.STAROSTA_STATIC_SCHEDULE !== '') {
+      const staticConfig = fs.readFileSync(path.join(__dirname, 'config.js'), 'utf8');
+      return `${staticConfig.trimEnd()}\nwindow.STAROSTA_STATIC_SCHEDULE = ${staticSched};\n`;
+    }
+    return null;
+  }
+
   const str = v => JSON.stringify(String(v || ''));
   return '// Server-configured cloud endpoints\n'
     + `window.STAROSTA_API = ${str(process.env.STAROSTA_API)};\n`
     + `window.STAROSTA_SUPABASE_URL = ${str(process.env.STAROSTA_SUPABASE_URL)};\n`
     + `window.STAROSTA_SUPABASE_FALLBACK_URL = ${str(process.env.STAROSTA_SUPABASE_FALLBACK_URL)};\n`
     + `window.STAROSTA_SUPABASE_KEY = ${str(process.env.STAROSTA_SUPABASE_KEY)};\n`
-    + `window.STAROSTA_STATIC_SCHEDULE = ${process.env.STAROSTA_STATIC_SCHEDULE === '1'};\n`
+    + `window.STAROSTA_STATIC_SCHEDULE = ${staticSched};\n`
     + `window.STAROSTA_YANDEX_FUNCTION_URL = ${str(process.env.STAROSTA_YANDEX_FUNCTION_URL)};\n`;
 }
 
@@ -772,8 +786,10 @@ function server() {
       }
       if (req.method === 'GET' && url.pathname === '/config.js') {
         const body = buildRuntimeConfigJs();
-        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-        return res.end(body);
+        if (body !== null) {
+          res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+          return res.end(body);
+        }
       }
       if (req.method === 'GET' && url.pathname === '/api/health') return json(res, 200, { ok: true, service: 'starosta-bgtu' });
       if (req.method === 'GET' && url.pathname === '/api/bgtu/schedule') {
@@ -918,4 +934,4 @@ if (require.main === module) {
   else server();
 }
 
-module.exports = { parseSchedule, findSelectedGroup, parseCurrentWeek, cleanText, getSchedule, getTeachersSchedule, validateScheduleSnapshot, writeDiskScheduleCache, readSnapshotFile, scheduleCachePath, teachersScheduleCachePath };
+module.exports = { parseSchedule, findSelectedGroup, parseCurrentWeek, cleanText, getSchedule, getTeachersSchedule, validateScheduleSnapshot, writeDiskScheduleCache, readSnapshotFile, scheduleCachePath, teachersScheduleCachePath, buildRuntimeConfigJs };

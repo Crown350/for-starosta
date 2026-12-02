@@ -126,3 +126,37 @@ test('local-copy logout wins over pending init and attempts all key deletions ev
   assert.equal(data.has('k-cloud-draft'), false);
   assert.equal(data.has('k-offline'), false);
 });
+
+test('server.js buildRuntimeConfigJs keeps static config.js unless local keys or overrides are configured', () => {
+  const { buildRuntimeConfigJs } = require('../server.js');
+  const envKeys = ['OWNER_KEY', 'DEPUTY_KEY', 'STAROSTA_USE_CLOUD_CONFIG', 'STAROSTA_LOCAL_ONLY', 'STAROSTA_SUPABASE_URL', 'STAROSTA_API', 'STAROSTA_YANDEX_FUNCTION_URL', 'STAROSTA_STATIC_SCHEDULE'];
+  const saved = Object.fromEntries(envKeys.map(k => [k, process.env[k]]));
+  try {
+    for (const k of envKeys) delete process.env[k];
+    assert.equal(buildRuntimeConfigJs(), null);
+
+    process.env.OWNER_KEY = '';
+    process.env.DEPUTY_KEY = '';
+    assert.equal(buildRuntimeConfigJs(), null);
+
+    process.env.OWNER_KEY = 'a'.repeat(32);
+    const localJs = buildRuntimeConfigJs();
+    assert.ok(localJs.includes("window.STAROSTA_SUPABASE_URL = '';"));
+
+    delete process.env.OWNER_KEY;
+    process.env.STAROSTA_LOCAL_ONLY = '1';
+    assert.ok(buildRuntimeConfigJs().includes("window.STAROSTA_SUPABASE_URL = '';"));
+
+    delete process.env.STAROSTA_LOCAL_ONLY;
+    process.env.STAROSTA_USE_CLOUD_CONFIG = '1';
+    assert.equal(buildRuntimeConfigJs(), null);
+
+    process.env.STAROSTA_SUPABASE_URL = 'https://custom.supabase.co';
+    assert.ok(buildRuntimeConfigJs().includes('https://custom.supabase.co'));
+  } finally {
+    for (const k of envKeys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+});
