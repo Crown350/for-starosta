@@ -11,6 +11,7 @@
   "icon-192.png",
   "icon-512.png",
   "schedule.json",
+  "teachers-schedule.json",
   "data/curriculum.json",
   "vendor/ocr/tesseract.min.js",
   "vendor/ocr/worker.min.js",
