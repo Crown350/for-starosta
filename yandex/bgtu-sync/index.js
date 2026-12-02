@@ -76,7 +76,7 @@ const cors={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no
 const reply=(body,statusCode=200)=>({statusCode,headers:cors,isBase64Encoded:false,body:JSON.stringify(body)});
 exports.handler=async(event={},context={})=>{
   const method=event.httpMethod;
-  if(method==='OPTIONS')return reply({},204);
+  if(method==='OPTIONS')return {statusCode:204,headers:cors,isBase64Encoded:false,body:''};
   if(method&&!['GET','POST'].includes(method))return reply({ok:false,error:'Метод не поддерживается'},405);
   const metadata=!method&&event.messages?.[0]?.event_metadata;
   const timer=metadata?.event_type==='yandex.cloud.events.serverless.triggers.TimerMessage';
@@ -85,7 +85,7 @@ exports.handler=async(event={},context={})=>{
     const result=await sync({origin,triggerId:timer?metadata.trigger_id:null});
     console.log(JSON.stringify({origin,triggerId:metadata?.trigger_id||null,requestId:context.requestId,
       ok:result.ok,cached:result.cached,changed:result.changed,lessons:result.lessons.length,last_attempt_at:result.last_attempt_at,fetchedAt:result.fetchedAt}));
-    if(result.error){console.error(result.error);if(timer)throw new Error(result.error);}
+    if(result.error){console.error(result.error);if(timer)throw new Error(result.error);return reply({...result,error:'Не удалось обновить расписание БГТУ.'},502);}
     return reply(result,result.ok?200:502);
   }catch(error){
     const message=`bgtu-sync: ${error.code||error.message}`;console.error(message);

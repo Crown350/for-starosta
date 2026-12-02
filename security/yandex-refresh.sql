@@ -11,7 +11,7 @@ begin
   set last_attempt_at=clock_timestamp(),request_token=gen_random_uuid(),
       refresh_until=clock_timestamp()+interval '7 minutes',attempt_count=attempt_count+1,
       last_attempt_source=case when origin='timer' then 'timer' else 'http' end,last_trigger_id=left(trigger_id,100)
-  where id=1 and (last_attempt_at is null or last_attempt_at<=clock_timestamp()-interval '60 seconds')
+  where id=1 and (origin='timer' or last_attempt_at is null or last_attempt_at<=clock_timestamp()-interval '60 seconds')
     and (refresh_until is null or refresh_until<=clock_timestamp())
   returning * into item;
   acquired:=found;
@@ -24,6 +24,9 @@ language plpgsql security definer set search_path='' as $$
 declare item starosta_private.schedule_cache%rowtype; saved jsonb;
 begin
   select * into item from starosta_private.schedule_cache where id=1 for update;
+  if item.request_token = lease and item.refresh_until is null then
+    return jsonb_build_object('changed',false,'superseded',false,'cache',to_jsonb(item));
+  end if;
   if item.request_token is distinct from lease or item.refresh_until is null then
     return jsonb_build_object('changed',false,'superseded',true,'cache',to_jsonb(item));
   end if;
