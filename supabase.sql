@@ -27,8 +27,10 @@ begin
   ) then raise sqlstate 'PT401' using message='Неверный или отозванный ключ'; end if;
   if operation='session' then return jsonb_build_object('ok',true,'role','editor'); end if;
   if operation not in ('read','write') then raise sqlstate 'PT400' using message='Неизвестная операция'; end if;
-  select * into row_data from starosta_private.journal where id=1 for update;
-  if operation='write' then
+  if operation='read' then
+    select * into row_data from starosta_private.journal where id=1;
+  else
+    select * into row_data from starosta_private.journal where id=1 for update;
     if expected_revision is distinct from row_data.revision then raise sqlstate 'PT409' using message='Данные изменились на другом устройстве. Скачайте черновик и загрузите облачную версию.'; end if;
     if payload is null or jsonb_typeof(payload)<>'object' or octet_length(payload::text)>2097152 or jsonb_typeof(payload->'group') is distinct from 'string' then
       raise sqlstate 'PT400' using message='Неверные данные или размер больше 2 МБ';

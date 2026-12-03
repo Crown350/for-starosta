@@ -2,6 +2,8 @@ alter table starosta_private.journal drop constraint journal_id_check;
 alter table starosta_private.journal add column group_id text not null default 'main' unique;
 alter table starosta_private.journal add column use_public_schedule boolean not null default true;
 alter table starosta_private.keys add column group_id text not null default 'main' references starosta_private.journal(group_id);
+alter table starosta_private.keys drop constraint if exists keys_pkey;
+alter table starosta_private.keys add primary key (group_id, label);
 create unique index keys_key_hash_unique on starosta_private.keys(key_hash);
 create or replace function public.starosta_state(access_key text, operation text default 'read', expected_revision bigint default null, payload jsonb default null)
 returns jsonb language plpgsql security definer set search_path = '' as $$
@@ -14,13 +16,14 @@ begin
   select use_public_schedule into public_schedule from starosta_private.journal where group_id=target_group;
   if operation='session' then return jsonb_build_object('ok',true,'role','editor','groupId',target_group,'usePublicSchedule',public_schedule); end if;
   if operation not in ('read','write') then raise sqlstate 'PT400' using message='Неизвестная операция'; end if;
-  select * into row_data from starosta_private.journal where group_id=target_group for update;
+  if operation='read' then select * into row_data from starosta_private.journal where group_id=target_group;
+  else select * into row_data from starosta_private.journal where group_id=target_group for update; end if;
   if operation='write' then
     if expected_revision is distinct from row_data.revision then raise sqlstate 'PT409' using message='Данные изменились на другом устройстве. Скачайте черновик и загрузите облачную версию.'; end if;
     if payload is null or jsonb_typeof(payload)<>'object' or octet_length(payload::text)>2097152 or jsonb_typeof(payload->'group') is distinct from 'string' then
       raise sqlstate 'PT400' using message='Неверные данные или размер больше 2 МБ';
     end if;
-    if payload->>'group' is distinct from row_data.data->>'group' then
+    if row_data.data is not null and row_data.data->>'group' is not null and payload->>'group' is distinct from row_data.data->>'group' then
       raise sqlstate 'PT403' using message='Ключ не разрешает менять группу журнала';
     end if;
     foreach k in array array['students','teachers','subjects','lessons','works','funds','tpl'] loop

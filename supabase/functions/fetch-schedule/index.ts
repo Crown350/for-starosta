@@ -6,7 +6,9 @@ Deno.serve(async(req:Request)=>{
   if(!['GET','POST'].includes(req.method))return reply({ok:false,error:'Метод не поддерживается'},405);
   try{
     const key=Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
-    const res=await fetch(`${Deno.env.get('SUPABASE_URL')}/rest/v1/rpc/read_schedule_cache`,{method:'POST',headers:{apikey:key,Authorization:`Bearer ${key}`,'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(10000)});
+    const reqHeaders:Record<string,string>={apikey:key,'Content-Type':'application/json'};
+    if(!key.startsWith('sb_secret_')&&!key.startsWith('sb_publishable_'))reqHeaders.Authorization=`Bearer ${key}`;
+    const res=await fetch(`${Deno.env.get('SUPABASE_URL')}/rest/v1/rpc/read_schedule_cache`,{method:'POST',headers:reqHeaders,body:'{}',signal:AbortSignal.timeout(10000)});
     if(!res.ok)throw new Error('cache');
     const cache=await res.json();
     if(!cache?.json)throw new Error('empty');

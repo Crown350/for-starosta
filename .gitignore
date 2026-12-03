@@ -25,3 +25,8 @@ editor-keys*.txt
 # Local JSON/JSONL exports, logs and private configuration
 /local-private/
 /supabase/.temp/
+
+# Local Docker setup (not used for production hosting)
+/Dockerfile
+/.dockerignore
+/docker-compose.yml

@@ -38,9 +38,9 @@ function normalize(s) {
 
 function attr(attrs, name) {
   const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`\\b${escaped}\\s*=\\s*["']([^"']*)["']`, 'i');
+  const re = new RegExp(`\\b${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + '`' + `]+))`, 'i');
   const m = String(attrs || '').match(re);
-  return m ? m[1] : '';
+  return m ? (m[1] ?? m[2] ?? m[3] ?? '') : '';
 }
 
 function classHas(attrs, className) {
@@ -136,15 +136,15 @@ function parseSchedule(html, fallbackWeek = 'odd') {
 
       let explicitWeek = '';
       const allRowText = normalize(tr[1]);
-      if (/неч[её]т/i.test(allRowText)) explicitWeek = 'odd';
-      else if (/ч[её]т/i.test(allRowText)) explicitWeek = 'even';
+      if (/(?:^|[^\p{L}])неч[её]т\p{L}*\s+нед/iu.test(allRowText)) explicitWeek = 'odd';
+      else if (/(?:^|[^\p{L}])ч[её]т\p{L}*\s+нед/iu.test(allRowText)) explicitWeek = 'even';
 
       const slotKey = `${day}|${currentTime}`;
       const idx = occurrence.get(slotKey) || 0;
       occurrence.set(slotKey, idx + 1);
 
       const m = currentTime.match(/^(\d{1,2}:\d{2})\s*[-–—]\s*(\d{1,2}:\d{2})$/);
-      const pair = m ? (TIME_TO_PAIR.get(m[1]) || 0) : 0;
+      const pair = m ? (TIME_TO_PAIR.get(m[1].padStart(5, '0')) || 0) : 0;
       if (!subject) continue;
       rows.push({
         _slotKey: slotKey,
@@ -165,10 +165,11 @@ function parseSchedule(html, fallbackWeek = 'odd') {
   const slotCounts = new Map();
   for (const r of rows) slotCounts.set(r._slotKey, (slotCounts.get(r._slotKey) || 0) + 1);
   for (const r of rows) {
-    if (r.week) continue;
-    const count = slotCounts.get(r._slotKey) || 0;
-    if ((occurrence.get(r._slotKey) || count) === 1) r.week = 'both';
-    else r.week = (r._idx % 2 === 1) ? 'even' : 'odd';
+    if (!r.week) {
+      const count = slotCounts.get(r._slotKey) || 0;
+      if ((occurrence.get(r._slotKey) || count) === 1) r.week = 'both';
+      else r.week = (r._idx % 2 === 1) ? 'even' : 'odd';
+    }
     delete r._slotKey;
     delete r._idx;
     delete r.explicitWeek;

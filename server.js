@@ -4,6 +4,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { Readable } = require('node:stream');
 const { URL } = require('node:url');
 
 const HOST = process.env.HOST || '127.0.0.1';
@@ -19,10 +20,18 @@ const DEFAULTS = {
 };
 const UA = 'Starosta-BGTU/10 (+https://www.tu-bryansk.ru/education/schedule/)';
 const CACHE_TTL_MS = 60_000;
+const TEACHERS_CACHE_TTL_MS = 3600_000;
+const TEACHERS_REFRESH_COOLDOWN_MS = 10 * 60_000;
 const STALE_AFTER_MS = 6 * 3600_000;
 const MAX_CACHE_ENTRIES = 20;
+const MAX_CUSTOM_INFLIGHT = 8;
 const scheduleCache = new Map();
 const inflightRequests = new Map();
+let defaultScheduleEntry = null;
+let teachersMemoryCache = null;
+const customTeachersCache = new Map();
+const teachersInflight = new Map();
+let teachersLastRefreshAt = 0;
 
 const DAY_MAP = {
   воскресенье: 0,
@@ -64,9 +73,9 @@ function normalize(s) {
 
 function attr(attrs, name) {
   const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`\\b${escaped}\\s*=\\s*["']([^"']*)["']`, 'i');
+  const re = new RegExp(`\\b${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + '`' + `]+))`, 'i');
   const m = String(attrs || '').match(re);
-  return m ? m[1] : '';
+  return m ? (m[1] ?? m[2] ?? m[3] ?? '') : '';
 }
 
 function classHas(attrs, className) {
@@ -162,15 +171,15 @@ function parseSchedule(html, fallbackWeek = 'odd') {
 
       let explicitWeek = '';
       const allRowText = normalize(tr[1]);
-      if (/неч[её]т/i.test(allRowText)) explicitWeek = 'odd';
-      else if (/ч[её]т/i.test(allRowText)) explicitWeek = 'even';
+      if (/(?:^|[^\p{L}])неч[её]т\p{L}*\s+нед/iu.test(allRowText)) explicitWeek = 'odd';
+      else if (/(?:^|[^\p{L}])ч[её]т\p{L}*\s+нед/iu.test(allRowText)) explicitWeek = 'even';
 
       const slotKey = `${day}|${currentTime}`;
       const idx = occurrence.get(slotKey) || 0;
       occurrence.set(slotKey, idx + 1);
 
       const m = currentTime.match(/^(\d{1,2}:\d{2})\s*[-–—]\s*(\d{1,2}:\d{2})$/);
-      const pair = m ? (TIME_TO_PAIR.get(m[1]) || 0) : 0;
+      const pair = m ? (TIME_TO_PAIR.get(m[1].padStart(5, '0')) || 0) : 0;
       if (!subject) continue;
       rows.push({
         _slotKey: slotKey,
@@ -191,10 +200,11 @@ function parseSchedule(html, fallbackWeek = 'odd') {
   const slotCounts = new Map();
   for (const r of rows) slotCounts.set(r._slotKey, (slotCounts.get(r._slotKey) || 0) + 1);
   for (const r of rows) {
-    if (r.week) continue;
-    const count = slotCounts.get(r._slotKey) || 0;
-    if ((occurrence.get(r._slotKey) || count) === 1) r.week = 'both';
-    else r.week = (r._idx % 2 === 1) ? 'even' : 'odd';
+    if (!r.week) {
+      const count = slotCounts.get(r._slotKey) || 0;
+      if ((occurrence.get(r._slotKey) || count) === 1) r.week = 'both';
+      else r.week = (r._idx % 2 === 1) ? 'even' : 'odd';
+    }
     delete r._slotKey;
     delete r._idx;
     delete r.explicitWeek;
@@ -210,10 +220,22 @@ function parseSchedule(html, fallbackWeek = 'odd') {
   });
 }
 
-function cookieHeader(setCookie) {
-  if (!setCookie) return '';
+function mergeCookieHeader(existing, setCookie) {
+  if (!setCookie) return existing || '';
+  const map = new Map();
+  if (existing) {
+    for (const piece of String(existing).split(/;\s*/)) {
+      const idx = piece.indexOf('=');
+      if (idx > 0) map.set(piece.slice(0, idx).trim(), piece.slice(idx + 1).trim());
+    }
+  }
   const pieces = Array.isArray(setCookie) ? setCookie : String(setCookie).split(/,(?=[^;]+?=)/);
-  return pieces.map(x => x.split(';')[0].trim()).filter(Boolean).join('; ');
+  for (const raw of pieces) {
+    const first = raw.split(';')[0].trim();
+    const idx = first.indexOf('=');
+    if (idx > 0) map.set(first.slice(0, idx).trim(), first.slice(idx + 1).trim());
+  }
+  return [...map.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
 }
 
 async function fetchText(url, options, jar) {
@@ -224,8 +246,7 @@ async function fetchText(url, options, jar) {
   if (jar.cookie) headers.set('Cookie', jar.cookie);
   const response = await fetch(url, { ...options, headers, redirect: 'follow', signal: AbortSignal.timeout(15000) });
   const set = response.headers.getSetCookie ? response.headers.getSetCookie() : response.headers.get('set-cookie');
-  const next = cookieHeader(set);
-  if (next) jar.cookie = jar.cookie ? `${jar.cookie}; ${next}` : next;
+  jar.cookie = mergeCookieHeader(jar.cookie, set);
   const text = await response.text();
   if (!response.ok) throw new Error(`БГТУ HTTP ${response.status}`);
   return { response, text };
@@ -252,7 +273,62 @@ function mockSchedule() {
 function badRequest(message) {
   const err = new Error(message);
   err.status = 400;
+  err.expose = true;
   return err;
+}
+
+const BANNED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+function hasUnsafeObjectKeys(val) {
+  if (!val || typeof val !== 'object') return false;
+  const stack = [val];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (Array.isArray(cur)) {
+      for (const item of cur) if (item && typeof item === 'object') stack.push(item);
+    } else if (cur && typeof cur === 'object') {
+      for (const key of Object.getOwnPropertyNames(cur)) {
+        if (BANNED_KEYS.has(key)) return true;
+        const child = cur[key];
+        if (child && typeof child === 'object') stack.push(child);
+      }
+    }
+  }
+  return false;
+}
+
+function buildRuntimeConfigJs() {
+  const hasLocalKeys = Boolean(process.env.OWNER_KEY || process.env.DEPUTY_KEY);
+  const hasCloudEnv = Boolean(process.env.STAROSTA_SUPABASE_URL || process.env.STAROSTA_API || process.env.STAROSTA_YANDEX_FUNCTION_URL);
+  const wantCloudConfig = process.env.STAROSTA_USE_CLOUD_CONFIG === '1';
+  const forceLocalOnly = process.env.STAROSTA_USE_CLOUD_CONFIG === '0' || process.env.STAROSTA_LOCAL_ONLY === '1';
+  const staticSched = process.env.STAROSTA_STATIC_SCHEDULE === '1' || process.env.STAROSTA_STATIC_SCHEDULE === 'true';
+
+  if ((hasLocalKeys && !hasCloudEnv && !wantCloudConfig) || (forceLocalOnly && !hasCloudEnv && !wantCloudConfig)) {
+    return '// Self-hosted server config: keeps access keys and schedule traffic local.\n'
+      + "window.STAROSTA_API = '';\n"
+      + "window.STAROSTA_SUPABASE_URL = '';\n"
+      + "window.STAROSTA_SUPABASE_FALLBACK_URL = '';\n"
+      + "window.STAROSTA_SUPABASE_KEY = '';\n"
+      + `window.STAROSTA_STATIC_SCHEDULE = ${staticSched};\n`
+      + "window.STAROSTA_YANDEX_FUNCTION_URL = '';\n";
+  }
+
+  if (!hasCloudEnv) {
+    if (process.env.STAROSTA_STATIC_SCHEDULE != null && process.env.STAROSTA_STATIC_SCHEDULE !== '') {
+      const staticConfig = fs.readFileSync(path.join(__dirname, 'config.js'), 'utf8');
+      return `${staticConfig.trimEnd()}\nwindow.STAROSTA_STATIC_SCHEDULE = ${staticSched};\n`;
+    }
+    return null;
+  }
+
+  const str = v => JSON.stringify(String(v || ''));
+  return '// Server-configured cloud endpoints\n'
+    + `window.STAROSTA_API = ${str(process.env.STAROSTA_API)};\n`
+    + `window.STAROSTA_SUPABASE_URL = ${str(process.env.STAROSTA_SUPABASE_URL)};\n`
+    + `window.STAROSTA_SUPABASE_FALLBACK_URL = ${str(process.env.STAROSTA_SUPABASE_FALLBACK_URL)};\n`
+    + `window.STAROSTA_SUPABASE_KEY = ${str(process.env.STAROSTA_SUPABASE_KEY)};\n`
+    + `window.STAROSTA_STATIC_SCHEDULE = ${staticSched};\n`
+    + `window.STAROSTA_YANDEX_FUNCTION_URL = ${str(process.env.STAROSTA_YANDEX_FUNCTION_URL)};\n`;
 }
 
 function cleanParam(value, fallback, label, maxLen = 120) {
@@ -389,7 +465,7 @@ function pruneMemoryCache() {
 }
 
 function fallbackScheduleSnapshot(requestedGroup, cacheKey) {
-  const mem = cacheKey ? scheduleCache.get(cacheKey) : null;
+  const mem = defaultScheduleEntry && defaultScheduleEntry.key === cacheKey ? defaultScheduleEntry : (cacheKey ? scheduleCache.get(cacheKey) : null);
   if (mem?.data) {
     return { ...mem.data, cached: true, stale: Date.now() - mem.at >= CACHE_TTL_MS, cacheSource: 'memory' };
   }
@@ -403,6 +479,155 @@ function fallbackScheduleSnapshot(requestedGroup, cacheKey) {
     return { ...bundled, cached: true, stale: true, cacheSource: 'bundled' };
   }
   return null;
+}
+
+function teachersScheduleCachePath() {
+  if (process.env.TEACHERS_SCHEDULE_CACHE_FILE) return path.resolve(process.env.TEACHERS_SCHEDULE_CACHE_FILE);
+  const baseDir = process.env.DATA_DIR
+    ? path.resolve(process.env.DATA_DIR)
+    : path.join(__dirname, 'local-private');
+  return path.join(baseDir, 'bgtu-teachers-schedule-cache.json');
+}
+
+function readTeacherSnapshotFile(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return null;
+    const { validateTeacherScheduleSnapshot } = require('./scripts/collect-teachers-schedule.cjs');
+    return validateTeacherScheduleSnapshot(JSON.parse(fs.readFileSync(filePath, 'utf8')));
+  } catch {
+    return null;
+  }
+}
+
+function writeDiskTeachersCache(snapshot) {
+  const { validateTeacherScheduleSnapshot } = require('./scripts/collect-teachers-schedule.cjs');
+  const valid = validateTeacherScheduleSnapshot(snapshot);
+  if (!valid) throw new Error('Некорректный снимок расписания преподавателей');
+  const targetPath = teachersScheduleCachePath();
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  const fd = fs.openSync(tmpPath, 'w', 0o600);
+  try {
+    fs.writeSync(fd, JSON.stringify(valid), 0, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+  return valid;
+}
+
+function fallbackTeachersSnapshot(period = '') {
+  if (period) {
+    const custom = customTeachersCache.get(period);
+    if (custom?.data) {
+      return { ...custom.data, cached: true, stale: Date.now() - custom.at >= TEACHERS_CACHE_TTL_MS, cacheSource: 'memory' };
+    }
+  }
+  if (teachersMemoryCache?.data && (!period || teachersMemoryCache.data.period === period)) {
+    const fetchedMs = Date.parse(teachersMemoryCache.data.fetchedAt) || teachersMemoryCache.at;
+    return { ...teachersMemoryCache.data, cached: true, stale: Date.now() - fetchedMs >= TEACHERS_CACHE_TTL_MS, cacheSource: 'memory' };
+  }
+  const disk = readTeacherSnapshotFile(teachersScheduleCachePath());
+  if (disk && (!period || disk.period === period)) {
+    const stale = Date.now() - Date.parse(disk.fetchedAt) >= STALE_AFTER_MS;
+    return { ...disk, cached: true, stale, cacheSource: 'disk' };
+  }
+  const bundled = readTeacherSnapshotFile(path.join(__dirname, 'teachers-schedule.json'));
+  if (bundled && (!period || bundled.period === period)) {
+    return { ...bundled, cached: true, stale: true, cacheSource: 'bundled' };
+  }
+  return null;
+}
+
+async function getTeachersSchedule(params = {}) {
+  const rawParams = params && typeof params === 'object' ? params : {};
+  const forceRefresh = rawParams.refresh === '1' || rawParams.refresh === 'true';
+  const period = cleanParam(rawParams.period, '', 'period', 40);
+  if (period && !/^\d{4}-\d{4}_[12]_\d+$/.test(period)) {
+    throw badRequest('Некорректный параметр period');
+  }
+
+  const cachedForPeriod = period ? customTeachersCache.get(period) : teachersMemoryCache;
+  if (cachedForPeriod?.data && Date.now() - cachedForPeriod.at < TEACHERS_CACHE_TTL_MS && (!forceRefresh || Date.now() - teachersLastRefreshAt < TEACHERS_REFRESH_COOLDOWN_MS)) {
+    return { ...cachedForPeriod.data, cached: true, stale: false, cacheSource: 'memory' };
+  }
+
+  if (!period) {
+    const disk = readTeacherSnapshotFile(teachersScheduleCachePath());
+    if (disk) {
+      const diskAge = Date.now() - Date.parse(disk.fetchedAt);
+      if (diskAge < TEACHERS_CACHE_TTL_MS && (!forceRefresh || Date.now() - teachersLastRefreshAt < TEACHERS_REFRESH_COOLDOWN_MS)) {
+        teachersMemoryCache = { at: Date.parse(disk.fetchedAt), data: disk };
+        return { ...disk, cached: true, stale: false, cacheSource: 'disk' };
+      }
+      if (!forceRefresh) {
+        if (Date.now() - teachersLastRefreshAt >= TEACHERS_REFRESH_COOLDOWN_MS) {
+          void getTeachersSchedule({ refresh: '1' }).catch(() => {});
+        }
+        return { ...disk, cached: true, stale: diskAge >= STALE_AFTER_MS, cacheSource: 'disk' };
+      }
+    }
+    if (!forceRefresh) {
+      const bundled = readTeacherSnapshotFile(path.join(__dirname, 'teachers-schedule.json'));
+      if (bundled) {
+        if (Date.now() - teachersLastRefreshAt >= TEACHERS_REFRESH_COOLDOWN_MS) {
+          void getTeachersSchedule({ refresh: '1' }).catch(() => {});
+        }
+        return { ...bundled, cached: true, stale: true, cacheSource: 'bundled' };
+      }
+    }
+  }
+
+  const existing = fallbackTeachersSnapshot(period);
+  if (forceRefresh && existing && existing.cacheSource !== 'bundled' && Date.now() - teachersLastRefreshAt < TEACHERS_REFRESH_COOLDOWN_MS) {
+    return { ...existing, cached: true };
+  }
+
+  const inflightKey = period || 'default';
+  if (teachersInflight.has(inflightKey)) return teachersInflight.get(inflightKey);
+  if (period && teachersInflight.size >= MAX_CUSTOM_INFLIGHT) {
+    if (existing) return { ...existing, cached: true, stale: true };
+    throw Object.assign(new Error('Сервис расписания преподавателей занят. Повторите позже.'), { status: 503, expose: true });
+  }
+
+  const task = (async () => {
+    if (forceRefresh || !existing || existing.cacheSource !== 'bundled') {
+      teachersLastRefreshAt = Date.now();
+    }
+    try {
+      const { collectTeacherSchedules } = require('./scripts/collect-teachers-schedule.cjs');
+      const { snapshot } = await collectTeacherSchedules({
+        period: period || undefined,
+        parsers: { parseSchedule, parseCurrentWeek, cleanText }
+      });
+      if (!period) {
+        teachersMemoryCache = { at: Date.now(), data: snapshot };
+        try { writeDiskTeachersCache(snapshot); } catch {}
+      } else {
+        if (customTeachersCache.size >= 5) customTeachersCache.delete(customTeachersCache.keys().next().value);
+        customTeachersCache.set(period, { at: Date.now(), data: snapshot });
+      }
+      return { ...snapshot, cached: false, stale: false, cacheSource: 'live' };
+    } catch (err) {
+      const fb = fallbackTeachersSnapshot(period);
+      if (fb) return { ...fb, fallbackError: err?.message || 'Ошибка БГТУ' };
+      throw err;
+    } finally {
+      teachersInflight.delete(inflightKey);
+    }
+  })();
+
+  teachersInflight.set(inflightKey, task);
+  return task;
 }
 
 async function fetchLiveSchedule(cfg, rawParams) {
@@ -463,32 +688,35 @@ async function getSchedule(params = {}) {
     );
 
   const cacheKey = JSON.stringify(cfg);
-  const cached = scheduleCache.get(cacheKey);
+  const cached = (usesDefaultSchedule && defaultScheduleEntry?.key === cacheKey ? defaultScheduleEntry : null) || scheduleCache.get(cacheKey);
   if (cached && Date.now() - cached.at < CACHE_TTL_MS) return { ...cached.data, cached: true, stale: false };
 
   if (!cfg.group) {
     const fb = usesDefaultSchedule ? fallbackScheduleSnapshot('', cacheKey) : null;
     if (fb) return fb;
-    throw new Error('Не задана переменная GROUP (например О-26-ИСТ-сии-Б)');
+    throw Object.assign(new Error('Не задана переменная GROUP (например О-26-ИСТ-сии-Б)'), { status: 400, expose: true });
   }
 
   if (inflightRequests.has(cacheKey)) {
     return await inflightRequests.get(cacheKey);
   }
 
-  if (inflightRequests.size >= MAX_CACHE_ENTRIES) {
+  const customInflightCount = [...inflightRequests.entries()].filter(([, v]) => !v.isDefault).length;
+  if ((!usesDefaultSchedule && customInflightCount >= MAX_CUSTOM_INFLIGHT) || inflightRequests.size >= MAX_CACHE_ENTRIES) {
     const fallback = usesDefaultSchedule ? fallbackScheduleSnapshot(cfg.group, cacheKey) : cached?.data;
     if (fallback) return { ...fallback, cached: true, stale: true };
-    throw Object.assign(new Error('Сервис расписания занят. Повторите запрос позже.'), { status: 503 });
+    throw Object.assign(new Error('Сервис расписания занят. Повторите запрос позже.'), { status: 503, expose: true });
   }
 
   const job = (async () => {
     try {
       const data = await fetchLiveSchedule(cfg, rawParams);
-      pruneMemoryCache();
-      scheduleCache.set(cacheKey, { at: Date.now(), data });
       if (usesDefaultSchedule) {
+        defaultScheduleEntry = { key: cacheKey, at: Date.now(), data };
         try { writeDiskScheduleCache(data); } catch {}
+      } else {
+        pruneMemoryCache();
+        scheduleCache.set(cacheKey, { at: Date.now(), data });
       }
       return { ...data, cached: false, stale: false };
     } catch (err) {
@@ -501,6 +729,7 @@ async function getSchedule(params = {}) {
     }
   })();
 
+  job.isDefault = usesDefaultSchedule;
   inflightRequests.set(cacheKey, job);
   return await job;
 }
@@ -512,14 +741,63 @@ function json(res, status, payload) {
 }
 
 function server() {
+  if (process.env.ALLOWED_ORIGIN) {
+    process.env.ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN.split(',').map(x => x.trim()).filter(Boolean).join(',');
+  }
   const cloud = require('./cloud-server').createCloud();
   const s = http.createServer(async (req, res) => {
     try {
-      if (await cloud(req, res)) return;
-      const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+      let url;
+      try {
+        url = new URL(req.url || '/', 'http://localhost');
+      } catch {
+        return json(res, 400, { ok: false, error: 'Некорректный адрес запроса' });
+      }
+      if (url.pathname === '/api/state' && req.method === 'PUT') {
+        const cl = Number(req.headers['content-length']);
+        if (Number.isFinite(cl) && cl > 2 * 1024 * 1024) {
+          res.setHeader('Connection', 'close');
+          json(res, 413, { error: 'Данные больше 2 МБ' });
+          req.destroy();
+          return;
+        }
+        let size = 0;
+        const chunks = [];
+        for await (const chunk of req) {
+          size += chunk.length;
+          if (size > 2 * 1024 * 1024) {
+            res.setHeader('Connection', 'close');
+            json(res, 413, { error: 'Данные больше 2 МБ' });
+            req.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        }
+        const buf = Buffer.concat(chunks);
+        let parsed;
+        try { parsed = JSON.parse(buf.toString('utf8')); } catch { return json(res, 400, { error: 'Неверный JSON' }); }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || hasUnsafeObjectKeys(parsed)) {
+          return json(res, 400, { error: 'Неверная структура данных' });
+        }
+        const proxyReq = Object.assign(Readable.from([buf]), { url: req.url, method: req.method, headers: req.headers });
+        if (await cloud(proxyReq, res)) return;
+      } else if (await cloud(req, res)) {
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/config.js') {
+        const body = buildRuntimeConfigJs();
+        if (body !== null) {
+          res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+          return res.end(body);
+        }
+      }
       if (req.method === 'GET' && url.pathname === '/api/health') return json(res, 200, { ok: true, service: 'starosta-bgtu' });
       if (req.method === 'GET' && url.pathname === '/api/bgtu/schedule') {
         const data = await getSchedule(Object.fromEntries(url.searchParams.entries()));
+        return json(res, 200, data);
+      }
+      if (req.method === 'GET' && url.pathname === '/api/bgtu/teachers-schedule') {
+        const data = await getTeachersSchedule(Object.fromEntries(url.searchParams.entries()));
         return json(res, 200, data);
       }
       if (req.method === 'GET' && url.pathname === '/schedule.json') {
@@ -528,10 +806,17 @@ function server() {
           return json(res, 200, data);
         } catch {}
       }
+      if (req.method === 'GET' && url.pathname === '/teachers-schedule.json') {
+        try {
+          const data = await getTeachersSchedule({});
+          return json(res, 200, data);
+        } catch {}
+      }
       if (req.method === 'GET') {
         const fs = require('node:fs');
         const path = require('node:path');
         if (url.pathname === '/v2') { res.writeHead(308, {Location:'v2/'}); return res.end(); }
+        if (url.pathname === '/v3') { res.writeHead(308, {Location:'v3/'}); return res.end(); }
         const files = {
           '/ui-mode.js': ['ui-mode.js','application/javascript; charset=utf-8'],
           '/api-transport.js': ['api-transport.js','application/javascript; charset=utf-8'],
@@ -543,10 +828,22 @@ function server() {
           '/v2/dialogs.js': ['v2/dialogs.js','application/javascript; charset=utf-8'],
           '/v2/sw.js': ['v2/sw.js','application/javascript; charset=utf-8'],
           '/v2/manifest.webmanifest': ['v2/manifest.webmanifest','application/manifest+json; charset=utf-8'],
+          '/v3/': ['v3/index.html','text/html; charset=utf-8'],
+          '/v3/index.html': ['v3/index.html','text/html; charset=utf-8'],
+          '/v3/styles.css': ['v3/styles.css','text/css; charset=utf-8'],
+          '/v3/app.js': ['v3/app.js','application/javascript; charset=utf-8'],
+          '/v3/cloud.js': ['v3/cloud.js','application/javascript; charset=utf-8'],
+          '/v3/dialogs.js': ['v3/dialogs.js','application/javascript; charset=utf-8'],
+          '/v3/sw.js': ['v3/sw.js','application/javascript; charset=utf-8'],
+          '/v3/manifest.webmanifest': ['v3/manifest.webmanifest','application/manifest+json; charset=utf-8'],
+          '/whats-new.js': ['whats-new.js','application/javascript; charset=utf-8'],
+          '/club/appearance.css': ['club/appearance.css','text/css; charset=utf-8'],
+          '/club/appearance.js': ['club/appearance.js','application/javascript; charset=utf-8'],
           '/': ['index.html','text/html; charset=utf-8'],
           '/index.html': ['index.html','text/html; charset=utf-8'],
           '/data/curriculum.json': ['data/curriculum.json','application/json; charset=utf-8'],
           '/schedule.json': ['schedule.json','application/json; charset=utf-8'],
+          '/teachers-schedule.json': ['teachers-schedule.json','application/json; charset=utf-8'],
           '/dialogs.js': ['dialogs.js','application/javascript; charset=utf-8'],
           '/app.js': ['app.js','application/javascript; charset=utf-8'],
           '/vendor/ocr/tesseract.min.js': ['vendor/ocr/tesseract.min.js','application/javascript'],
@@ -576,7 +873,9 @@ function server() {
       json(res, 404, { ok: false, error: 'Not found' });
     } catch (e) {
       const status = Number.isInteger(e?.status) && e.status >= 400 && e.status < 600 ? e.status : 502;
-      json(res, status, { ok: false, error: e?.message || 'Ошибка сервера' });
+      const msg = (e?.expose || (status >= 400 && status < 500)) ? (e?.message || 'Некорректный запрос') : 'Временная ошибка сервера';
+      if (!e?.expose) console.error('server error:', e?.message || e);
+      json(res, status, { ok: false, error: msg });
     }
   });
   s.listen(PORT, HOST, () => console.log(`Starosta BGTU: http://${HOST}:${PORT}`));
@@ -635,4 +934,4 @@ if (require.main === module) {
   else server();
 }
 
-module.exports = { parseSchedule, findSelectedGroup, parseCurrentWeek, cleanText, getSchedule, validateScheduleSnapshot, writeDiskScheduleCache, readSnapshotFile, scheduleCachePath };
+module.exports = { parseSchedule, findSelectedGroup, parseCurrentWeek, cleanText, getSchedule, getTeachersSchedule, validateScheduleSnapshot, writeDiskScheduleCache, readSnapshotFile, scheduleCachePath, teachersScheduleCachePath, buildRuntimeConfigJs };

@@ -8,10 +8,10 @@ self.addEventListener('fetch',e=>{
  if(e.request.method!=='GET'||u.origin!==BASE.origin||!u.pathname.startsWith(BASE.pathname)||u.pathname.includes('/api/'))return;
  e.respondWith((async()=>{
   const cache=await caches.open(CACHE);
-  try{
-   const response=await fetch(e.request);
-   if(response.ok)await cache.put(e.request,response.clone());
-   return response;
+   try{
+    const response=await fetch(e.request);
+    if(response.status===200)cache.put(e.request,response.clone()).catch(()=>{});
+    return response;
   }catch(_){
    const cached=await cache.match(e.request);if(cached)return cached;
    if(e.request.mode==='navigate'){
